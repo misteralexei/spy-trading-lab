@@ -1,0 +1,18 @@
+# Python cache
+__pycache__/
+*.pyc
+
+# Downloaded prices, run results, saved models and personal settings (made by the apps, not code)
+spy_trading_lab/
+gold_trading_lab/
+
+# Results of the early gold experiments (large, made by the scripts)
+*_all_runs.csv
+*_generations.csv
+*_champion.json
+*_run.log
+*_err.log
+paper_log.csv
+
+# Notebook checkpoints
+.ipynb_checkpoints/
