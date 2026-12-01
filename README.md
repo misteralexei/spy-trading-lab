@@ -10,7 +10,8 @@ Research only. Not financial advice.
 (unfinished bars, impossible prices and one-bar spikes are removed) and refreshed every 5 minutes.
 
 **Tab 1: AI models (evolution)**
-- Predicts the next 3 hours: up or down, up/down/sideways, or big move vs quiet.
+- Predicts up or down, up/down/sideways, or big move vs quiet, for a time ahead you choose:
+  3 market hours, 12 clock hours (the next opening price), the next market day, or 3 market days.
 - Each generation trains many models (simple formula, decision trees, neural network); the best are kept and varied.
 - You choose the inputs (price change, volatility, volume, time and calendar, news releases), the goal
   (steady profit, most profit, most correct guesses), how different new models are from the best ones,

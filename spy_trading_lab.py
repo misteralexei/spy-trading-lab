@@ -53,8 +53,55 @@ DATA_DIR = os.environ.get('SPY_LAB_DATA', os.path.join(LAB_DIR, 'price_data'))
 
 TICKER = 'SPY'           # the S&P 500 ETF
 NY = 'America/New_York'
-THRESH = 0.002           # a "big move" is more than 0.2%
-HORIZON_H = 3            # the AI predicts 3 market hours ahead
+THRESH = 0.002           # a "big move" in 3 hours is more than 0.2% (scaled for longer times, see thresh_for)
+HORIZON_H = 3            # news inputs look 3 hours ahead / back
+# How far ahead the AI predicts: (label, market hours, market days, clock hours).
+# 3 hours = 3 MARKET hours (the market is open 6.5 hours a day). A day = same time on the next market day.
+# 12 hours = 12 CLOCK hours: the market is always closed by then, so it is the next opening price
+# (usually the next morning at 9:30; on Friday, Monday's opening price).
+HORIZONS = {'3h': ('3 hours', 3, None, None), '12h': ('12 hours', None, None, 12),
+            '1d': ('Next day', None, 1, None), '3d': ('3 days', None, 3, None)}
+BARS_PER_DAY = {'5m': 78, '1h': 7}   # Yahoo hourly bars: 9:30, 10:30 ... 15:30 (the last one is 30 minutes)
+
+
+def horizon_bars(h, tf):
+    """Bars ahead. For clock hours the number varies, so this is the most it can be (used as a safety gap)."""
+    _, hours, days, clock = HORIZONS[h]
+    if clock:
+        return BARS_PER_DAY[tf]
+    return days * BARS_PER_DAY[tf] if days else bars(hours, tf)
+
+
+def horizon_hours(h):
+    _, hours, days, clock = HORIZONS[h]
+    return clock or (days * 6.5 if days else hours)
+
+
+def clock_change(df, tf, hours):
+    """Change from each bar's close to the first price traded at least `hours` clock hours later (forward),
+    and from the last price at least `hours` before to this close (backward)."""
+    start = df.index.as_unit('ns').asi8
+    end = start + TIMEFRAMES[tf]['minutes'] * 60_000_000_000
+    step = int(hours * 3_600_000_000_000)
+    o, c = df['Open'].values, df['Close'].values
+    j = np.searchsorted(start, end + step, side='left')
+    fwd = np.full(len(df), np.nan)
+    ok = j < len(df)
+    fwd[ok] = o[j[ok]] / c[ok] - 1
+    jb = np.searchsorted(end, end - step, side='right') - 1
+    back = np.full(len(df), np.nan)
+    okb = jb >= 0
+    back[okb] = c[okb] / c[jb[okb]] - 1
+    return pd.Series(fwd, index=df.index), pd.Series(back, index=df.index)
+
+
+def thresh_for(h):
+    """A "big move" grows with the time ahead: 0.2% in 3 hours, about 0.3% in a day, 0.5% in 3 days."""
+    return THRESH * math.sqrt(horizon_hours(h) / 3)
+
+
+def horizon_text(h):
+    return {'3h': 'in 3 hours', '12h': 'in 12 hours', '1d': 'next day', '3d': 'in 3 days'}[h]
 COST = 0.0005            # 0.05% lost on every buy and every sell (slippage, as in the SPY bot)
 N_ELITE = 20
 N_JOBS = max(1, (os.cpu_count() or 2) - 2)
@@ -142,9 +189,9 @@ FEAT_LABEL = {k: lab for items in INPUT_GROUPS.values() for k, lab in items}
 NEWS_FEATS = [k for k, _ in INPUT_GROUPS['News (Fed, inflation, jobs releases)']]
 
 TARGETS = {
-    'vol': 'Big move or quiet (next 3 hours)',
-    'dir': 'Up, down or sideways (next 3 hours)',
-    'updown': 'Up or down only (higher or lower in 3 hours)',
+    'vol': 'Big move or quiet',
+    'dir': 'Up, down or sideways',
+    'updown': 'Up or down only',
 }
 SHORT_NAME = {'vol': 'Big move or quiet', 'dir': 'Up, down or sideways', 'updown': 'Up or down only'}
 CHANCE = {'vol': 0.5, 'dir': 1 / 3, 'updown': 0.5}
@@ -192,9 +239,10 @@ def metric_of(goal):
     return {'profit': 'pnl', 'steady': 'steady'}.get(goal, 'bacc')
 
 
-def mem_key(target, goal, tf='5m'):
-    """Each prediction type, goal and price source has its own saved models."""
-    return f'SPY_{target}_{goal}_{tf}'
+def mem_key(target, goal, tf='5m', horizon='3h'):
+    """Each prediction type, goal, price source and time ahead has its own saved models.
+    3 hours keeps the names used before, so the models saved earlier are still found."""
+    return f'SPY_{target}_{goal}_{tf}' + ('' if horizon == '3h' else f'_{horizon}')
 
 
 def bars(hours, tf):
@@ -331,7 +379,7 @@ def event_times(dates, hhmm):
     return pd.DatetimeIndex(pd.to_datetime([f'{d} {hhmm}' for d in dates])).tz_localize(NY).as_unit('ns')
 
 
-def build_data(df, tf):
+def build_data(df, tf, horizon='3h'):
     k = lambda h: bars(h, tf)
     c, h, lo, v = df['Close'], df['High'], df['Low'], df['Volume']
     r = c.pct_change()
@@ -388,12 +436,19 @@ def build_data(df, tf):
         dd = np.where(jj < len(e), (e[np.minimum(jj, len(e) - 1)] - tv) / hour_ns, 999)
         f[f'{name}_next_3h'] = (dd < HORIZON_H).astype(int)
 
-    fwd = c.shift(-k(HORIZON_H)) / c - 1
-    y_vol = (fwd.abs() > THRESH).astype(float).where(fwd.notna())
-    y_dir = pd.Series(np.select([fwd > THRESH, fwd < -THRESH], [2, 0], default=1),
+    hb, th = horizon_bars(horizon, tf), thresh_for(horizon)
+    clock = HORIZONS[horizon][3]
+    if clock:
+        fwd, past = clock_change(df, tf, clock)
+    else:
+        fwd, past = c.shift(-hb) / c - 1, c.pct_change(hb)
+    y_vol = (fwd.abs() > th).astype(float).where(fwd.notna())
+    y_dir = pd.Series(np.select([fwd > th, fwd < -th], [2, 0], default=1),
                       index=df.index).astype(float).where(fwd.notna())
     y_updown = (fwd > 0).astype(float).where(fwd.notna())
-    return (f.assign(y_vol=y_vol, y_dir=y_dir, y_updown=y_updown, move=fwd.abs(), nb=c.pct_change().shift(-1))
+    # past_ret (the change over the same time back) is only for the simple comparison rules, not an AI input.
+    return (f.assign(y_vol=y_vol, y_dir=y_dir, y_updown=y_updown, move=fwd.abs(), nb=c.pct_change().shift(-1),
+                     past_ret=past)
             .replace([np.inf, -np.inf], np.nan).dropna())
 
 
@@ -509,23 +564,24 @@ def evaluate(g, feats, target, fit_df, eval_df):
         return None
 
 
-def baselines(fit_df, df, target):
+def baselines(fit_df, df, target, horizon='3h'):
     out = {}
     hour_rate = fit_df.groupby('hour')['y'].mean()
+    th, back = thresh_for(horizon), HORIZONS[horizon][0].lower().replace('next day', '1 day')
     if target == 'vol':
         out['Always BIG'] = score(np.ones(len(df)), df, target)
-        out['Last 3 hours moved > 0.2%'] = score((df['abs_ret_3'] > THRESH).values, df, target)
+        out[f'Last {back} moved > {th:.2%}'] = score((df['past_ret'].abs() > th).values, df, target)
         hour_rule = (df['hour'].map(hour_rate).fillna(0) > 0.5).values
         out['Usually-busy hour of day'] = score(hour_rule, df, target)
         out['Usually-busy hour OR news coming'] = score(hour_rule | (df['event_next_3h'].values == 1), df, target)
     elif target == 'dir':
         out['Always SIDEWAYS (never trade)'] = score(np.ones(len(df)), df, target)
         out['Always UP'] = score(np.full(len(df), 2), df, target)
-        out['Repeat last 3 hours direction'] = score(
-            np.select([df['ret_3'] > THRESH, df['ret_3'] < -THRESH], [2, 0], default=1), df, target)
+        out[f'Repeat last {back} direction'] = score(
+            np.select([df['past_ret'] > th, df['past_ret'] < -th], [2, 0], default=1), df, target)
     else:
         out['Always UP (buy and hold)'] = score(np.ones(len(df)), df, target)
-        out['Repeat last 3 hours direction'] = score((df['ret_3'] > 0).values, df, target)
+        out[f'Repeat last {back} direction'] = score((df['past_ret'] > 0).values, df, target)
         out['Usual direction for this hour'] = score((df['hour'].map(hour_rate).fillna(0.5) > 0.5).values, df, target)
     return out
 
@@ -603,18 +659,19 @@ def unpack_saved(saved_models, feats):
 
 # ================================================================ the AI search (runs in a background thread)
 def run_search(data, tf, target, feats, n_gens, n_per_gen, send, stop, seeds=(), goal='score',
-               variation=DEFAULT_VARIATION, kinds=ALL_KINDS, nn=DEFAULT_NN, report=True, holdout=None):
+               variation=DEFAULT_VARIATION, kinds=ALL_KINDS, nn=DEFAULT_NN, report=True, holdout=None,
+               horizon='3h'):
     """report=False: used by "Train until profitable". Nothing is saved; the result is returned
     (None if stopped) instead of being sent to the window."""
     from joblib import Parallel, delayed
-    mk, key = metric_of(goal), mem_key(target, goal, tf)
+    mk, key = metric_of(goal), mem_key(target, goal, tf, horizon)
     rng = np.random.default_rng(int(time.time()) % 100000)
     d = data.assign(y=data[f'y_{target}'])
     if holdout is None:
-        train, val, test = split(d, bars(HORIZON_H, tf))
+        train, val, test = split(d, horizon_bars(horizon, tf))
     else:
         # Walk-forward: learn and choose on all the past bars given, test on the next period (holdout).
-        gap = bars(HORIZON_H, tf)
+        gap = horizon_bars(horizon, tf)
         i1 = int(0.82 * len(d))
         train, val = d.iloc[:i1 - gap], d.iloc[i1:]
         test = holdout.assign(y=holdout[f'y_{target}'])
@@ -664,13 +721,13 @@ def run_search(data, tf, target, feats, n_gens, n_per_gen, send, stop, seeds=(),
     if any(no_news_mask) and no_news_mask != champ_g['mask']:
         test_no_news = evaluate(dict(champ_g, mask=no_news_mask), feats, target, fit_all, test)
     result = {
-        'target': target, 'goal': goal, 'timeframe': tf, 'memory_key': key,
+        'target': target, 'goal': goal, 'timeframe': tf, 'memory_key': key, 'horizon': horizon,
         'generations': n_gens, 'models_per_generation': n_per_gen, 'variation': variation,
         'kinds': list(kinds), 'neural_network': {'neurons': list(nn['h']), 'layers': nn['layers']},
         'inputs_allowed': feats, 'history': history,
         'champion': {k: v for k, v in champ_g.items() if k != 'mask'} | {'inputs': champ_r['inputs']},
         'validation': champ_r, 'test': test_res, 'test_without_news': test_no_news,
-        'baselines_test': baselines(fit_all, test, target),
+        'baselines_test': baselines(fit_all, test, target, horizon),
         'test_period': f'{test.index[0].date()} to {test.index[-1].date()}',
         'minutes': round((time.time() - t0) / 60, 1),
         'started_from_memory': len(seeds),
@@ -705,10 +762,11 @@ def walk_windows(index, tf):
     return wins
 
 
-def run_walk_forward(data, tf, target, feats, n_gens, n_per_gen, send, stop, goal, variation, kinds, nn):
+def run_walk_forward(data, tf, target, feats, n_gens, n_per_gen, send, stop, goal, variation, kinds, nn,
+                     horizon='3h'):
     """For each test period: a fresh AI search that only sees the bars BEFORE the period, then its champion
     trades the period once. Like using the lab for real, one period after the other."""
-    gap = bars(HORIZON_H, tf)
+    gap = horizon_bars(horizon, tf)
     wins = walk_windows(data.index, tf)
     word = WF_PERIOD[tf][1]
     t0 = time.time()
@@ -718,7 +776,7 @@ def run_walk_forward(data, tf, target, feats, n_gens, n_per_gen, send, stop, goa
         span = f'{period.index[0]:%Y-%m-%d} to {period.index[-1]:%Y-%m-%d}'
         send(('wf_window', k, len(wins), span, word))
         r = run_search(past, tf, target, feats, n_gens, n_per_gen, send, stop, (), goal, variation, kinds, nn,
-                       report=False, holdout=period)
+                       report=False, holdout=period, horizon=horizon)
         if r is None:
             send(('wf_stopped', rows))
             return
@@ -729,8 +787,8 @@ def run_walk_forward(data, tf, target, feats, n_gens, n_per_gen, send, stop, goa
                      'trades': test.get('trades', 0), 'bacc': test.get('bacc', float('nan')),
                      'kind': r['champion']['kind'], 'end': str(period.index[-1])})
         send(('wf_window_done', rows[-1]))
-    key = mem_key(target, goal, tf)
-    summary = {'target': target, 'goal': goal, 'timeframe': tf, 'period_word': word, 'rows': rows,
+    key = mem_key(target, goal, tf, horizon)
+    summary = {'target': target, 'goal': goal, 'timeframe': tf, 'horizon': horizon, 'period_word': word, 'rows': rows,
                'generations': n_gens, 'models_per_generation': n_per_gen, 'variation': variation,
                'kinds': list(kinds), 'minutes': round((time.time() - t0) / 60, 1)}
     stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
@@ -743,12 +801,12 @@ def run_walk_forward(data, tf, target, feats, n_gens, n_per_gen, send, stop, goa
 
 
 def run_until_profitable(data, tf, target, feats, n_gens, n_per_gen, send, stop, goal, variation, kinds, nn,
-                         max_tries, profit_target=0.0):
+                         max_tries, profit_target=0.0, horizon='3h'):
     """Fresh runs, one after the other, until a champion makes at least profit_target (0.05 = +5%) in the
     final test, after costs. profit_target 0 means any profit.
     The newest bars (the check period) are never used by any try: the winner is tested on them once,
     at the very end, to see whether its final-test profit was real or luck."""
-    gap = bars(HORIZON_H, tf)
+    gap = horizon_bars(horizon, tf)
     i_check = int((1 - CHECK_SHARE) * len(data))
     main, check = data.iloc[:i_check - gap], data.iloc[i_check:]
     check_txt = f'{check.index[0]:%Y-%m-%d} to {check.index[-1]:%Y-%m-%d}'
@@ -757,7 +815,7 @@ def run_until_profitable(data, tf, target, feats, n_gens, n_per_gen, send, stop,
     for k in range(1, max_tries + 1):
         send(('try', k, max_tries, check_txt))
         r = run_search(main, tf, target, feats, n_gens, n_per_gen, send, stop, (), goal, variation, kinds, nn,
-                       report=False)
+                       report=False, horizon=horizon)
         if r is None:
             send(('until_stopped', tries))
             return
@@ -769,8 +827,9 @@ def run_until_profitable(data, tf, target, feats, n_gens, n_per_gen, send, stop,
         if (pnl > 0) if profit_target <= 0 else (pnl >= profit_target):
             winner = r
             break
-    key = mem_key(target, goal, tf)
-    summary = {'target': target, 'goal': goal, 'timeframe': tf, 'max_tries': max_tries, 'tries': tries,
+    key = mem_key(target, goal, tf, horizon)
+    summary = {'target': target, 'goal': goal, 'timeframe': tf, 'horizon': horizon, 'max_tries': max_tries,
+               'tries': tries,
                'profit_target': profit_target,
                'check_period': check_txt, 'check_bars': len(check),
                'check_days': (check.index[-1] - check.index[0]).days, 'minutes': round((time.time() - t0) / 60, 1)}
@@ -780,7 +839,7 @@ def run_until_profitable(data, tf, target, feats, n_gens, n_per_gen, send, stop,
         fit = main.assign(y=main[f'y_{target}'])
         chk = check.assign(y=check[f'y_{target}'])
         summary['check'] = evaluate(g, f, target, fit, chk)
-        summary['check_baselines'] = baselines(fit, chk, target)
+        summary['check_baselines'] = baselines(fit, chk, target, horizon)
         summary['winner'] = winner
     stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     path = os.path.join(RESULTS_DIR, f'{stamp}_until_profitable_{key}.json')
@@ -800,12 +859,12 @@ def saved_to_full_genome(s):
     return g, feats
 
 
-def compare_models(data, tf, target, mem_entry, goal='score'):
+def compare_models(data, tf, target, mem_entry, goal='score', horizon='3h'):
     mk = metric_of(goal)
     d = data.assign(y=data[f'y_{target}'])
-    train, val, test = split(d, bars(HORIZON_H, tf))
+    train, val, test = split(d, horizon_bars(horizon, tf))
     fit_all = pd.concat([train, val])
-    out = {'target': target, 'goal': goal, 'timeframe': tf,
+    out = {'target': target, 'goal': goal, 'timeframe': tf, 'horizon': horizon,
            'test_period': f'{test.index[0].date()} to {test.index[-1].date()}',
            'runs': mem_entry.get('runs'), 'generations': mem_entry.get('generations'), 'models': {}}
     for name, s in [('First', mem_entry['original']), ('Latest', mem_entry['models'][0])]:
@@ -813,7 +872,7 @@ def compare_models(data, tf, target, mem_entry, goal='score'):
         out['models'][name] = {'kind': g['kind'], 'inputs': feats, 'saved': s.get('saved', mem_entry.get('updated')),
                                'val': evaluate(g, feats, target, train, val),
                                'test': evaluate(g, feats, target, fit_all, test)}
-    bv, bt = baselines(train, val, target), baselines(fit_all, test, target)
+    bv, bt = baselines(train, val, target, horizon), baselines(fit_all, test, target, horizon)
     best = max(bv, key=lambda k: bv[k][mk])   # the rule is chosen on the choosing period, not on the test
     out['models']['Best simple rule'] = {'kind': best, 'inputs': [], 'saved': '', 'val': bv[best], 'test': bt[best]}
     return out
@@ -1169,9 +1228,19 @@ class SpyTradingLab(tk.Tk):
 
         ttk.Label(left, text='1. What to predict', style='Head.TLabel').pack(anchor='w')
         self.target = tk.StringVar(value='updown')
-        for key, label in TARGETS.items():
-            ttk.Radiobutton(left, text=label, value=key, variable=self.target,
-                            command=self._on_target_change).pack(anchor='w', padx=8)
+        self.horizon = tk.StringVar(value='3h')
+        pr = ttk.Frame(left)
+        pr.pack(anchor='w', padx=8, pady=(2, 0))
+        self.target_box = ttk.Combobox(pr, values=list(TARGETS.values()), state='readonly', width=21)
+        self.target_box.pack(side='left')
+        self.target_box.bind('<<ComboboxSelected>>', lambda _: self._on_target_pick())
+        ttk.Label(pr, text='Time ahead:').pack(side='left', padx=(10, 4))
+        self.horizon_box = ttk.Combobox(pr, values=[v[0] for v in HORIZONS.values()], state='readonly', width=9)
+        self.horizon_box.pack(side='left')
+        self.horizon_box.bind('<<ComboboxSelected>>', lambda _: self._on_horizon_pick())
+        self.horizon_note = ttk.Label(left, text='', foreground='#555')
+        self.horizon_note.pack(anchor='w', padx=8)
+        self._show_prediction_choice()
         gl = ttk.Frame(left)
         gl.pack(anchor='w', padx=8, pady=(4, 0))
         ttk.Label(gl, text='Goal:', font=('Segoe UI', 9, 'bold')).grid(row=0, column=0, sticky='w')
@@ -1469,9 +1538,36 @@ class SpyTradingLab(tk.Tk):
         return 'score' if self.target.get() == 'vol' else self.goal.get()
 
     def _key(self):
-        return mem_key(self.target.get(), self._goal(), self.tf())
+        return mem_key(self.target.get(), self._goal(), self.tf(), self.horizon.get())
 
     def _on_goal_change(self):
+        self._refresh_memory_label()
+        if not self.history:
+            self._draw_chart()
+
+    def _show_prediction_choice(self):
+        """Puts the chosen prediction and time ahead in the two lists, and explains the time ahead."""
+        self.target_box.set(TARGETS[self.target.get()])
+        h = self.horizon.get()
+        self.horizon_box.set(HORIZONS[h][0])
+        tf = self.tf() if hasattr(self, 'timeframe') else '5m'
+        hb = horizon_bars(h, tf) if TIMEFRAMES[tf]['ai'] and not HORIZONS[h][3] else None
+        when = {'3h': '3 market hours later', '12h': '12 hours later: the next opening price (market closed)',
+                '1d': 'same time, next market day', '3d': 'same time, 3 market days later'}[h]
+        self.horizon_note.configure(text=f'Price {when}' + (f' = {hb} bars ahead.' if hb else '.')
+                                    + f' Big move = more than {thresh_for(h):.2%}.')
+
+    def _set_target(self, key):
+        self.target.set(key)
+        self._show_prediction_choice()
+
+    def _on_target_pick(self):
+        self.target.set({v: k for k, v in TARGETS.items()}[self.target_box.get()])
+        self._on_target_change()
+
+    def _on_horizon_pick(self):
+        self.horizon.set({v[0]: k for k, v in HORIZONS.items()}[self.horizon_box.get()])
+        self._show_prediction_choice()
         self._refresh_memory_label()
         if not self.history:
             self._draw_chart()
@@ -1483,6 +1579,7 @@ class SpyTradingLab(tk.Tk):
             self._draw_chart()
 
     def _on_tf_change(self):
+        self._show_prediction_choice()
         self._refresh_memory_label()
         self._update_note()
         if self.tf() in self.prices:
@@ -1520,11 +1617,12 @@ class SpyTradingLab(tk.Tk):
             df = df[df.index >= df.index[-1] - pd.Timedelta(days=days)]
         return df
 
-    def _get_built(self, tf, hist):
-        key = (tf, hist)
+    def _get_built(self, tf, hist, horizon=None):
+        horizon = horizon or self.horizon.get()
+        key = (tf, hist, horizon)
         if key not in self.built:
             self.q.put(('info', f'Preparing the AI inputs from the {TIMEFRAMES[tf]["short"]} bars ({hist})...'))
-            self.built[key] = build_data(self._view(tf, hist), tf)
+            self.built[key] = build_data(self._view(tf, hist), tf, horizon)
         return self.built[key]
 
     def _on_history_change(self):
@@ -1577,7 +1675,8 @@ class SpyTradingLab(tk.Tk):
             return
         t, goal, tf = self.target.get(), self._goal(), self.tf()
         m = load_memory().get(self._key())
-        name = f'{SHORT_NAME[t]}, goal {GOAL_NAME[goal]}, {TIMEFRAMES[tf]["short"]} bars'
+        name = (f'{SHORT_NAME[t]} {horizon_text(self.horizon.get())}, goal {GOAL_NAME[goal]}, '
+                f'{TIMEFRAMES[tf]["short"]} bars')
         if m and m.get('models'):
             best = max(s['selection_score'] for s in m['models'])
             what = {'profit': f'best choosing-period profit {self.p(best, sign=True)}',
@@ -1793,6 +1892,7 @@ class SpyTradingLab(tk.Tk):
             self.status.configure(text='Use at least 1 generation and 10 models.', foreground='#b3261e')
             return
         target, goal, tf, hist = self.target.get(), self._goal(), self.tf(), self.history_len.get()
+        horizon = self.horizon.get()
         kinds = self._kinds()
         if not kinds:
             self.status.configure(text='Tick at least one kind of model.', foreground='#b3261e')
@@ -1802,7 +1902,8 @@ class SpyTradingLab(tk.Tk):
             self.status.configure(text='Check the neural network size (neurons and layers).', foreground='#b3261e')
             return
         # Saved models of a kind that is not ticked are left out of this run (they stay saved).
-        seeds = [g for g in unpack_saved(load_memory().get(mem_key(target, goal, tf), {}).get('models', []), feats)
+        seeds = [g for g in unpack_saved(load_memory().get(mem_key(target, goal, tf, horizon), {}).get('models', []),
+                                         feats)
                  if g['kind'] in kinds]
         try:
             variation = int(self.variation.get())
@@ -1838,14 +1939,15 @@ class SpyTradingLab(tk.Tk):
         def work():
             try:
                 if walk_forward:
-                    run_walk_forward(self._get_built(tf, hist), tf, target, feats, n_gens, n_models, self.q.put,
-                                     self.stop, goal, variation, kinds, nn)
+                    run_walk_forward(self._get_built(tf, hist, horizon), tf, target, feats, n_gens, n_models,
+                                     self.q.put, self.stop, goal, variation, kinds, nn, horizon)
                 elif until_tries:
-                    run_until_profitable(self._get_built(tf, hist), tf, target, feats, n_gens, n_models, self.q.put,
-                                         self.stop, goal, variation, kinds, nn, until_tries, profit_target)
+                    run_until_profitable(self._get_built(tf, hist, horizon), tf, target, feats, n_gens, n_models,
+                                         self.q.put, self.stop, goal, variation, kinds, nn, until_tries,
+                                         profit_target, horizon)
                 else:
-                    run_search(self._get_built(tf, hist), tf, target, feats, n_gens, n_models, self.q.put, self.stop,
-                               seeds, goal, variation, kinds, nn)
+                    run_search(self._get_built(tf, hist, horizon), tf, target, feats, n_gens, n_models, self.q.put,
+                               self.stop, seeds, goal, variation, kinds, nn, horizon=horizon)
             except Exception as e:
                 self.q.put(('error', f'{type(e).__name__}: {e}'))
         self.worker = threading.Thread(target=work, daemon=True)
@@ -2187,7 +2289,8 @@ class SpyTradingLab(tk.Tk):
         tf = r.get('timeframe', '1h')
         o.insert('end', f'\nFINAL TEST on {TIMEFRAMES[tf]["short"]} bars never used for learning or choosing '
                         f'({r["test_period"]})\n', 'h')
-        o.insert('end', f'Prediction: {SHORT_NAME[t]}   |   chance level: {self.p(CHANCE[t])}   |   '
+        o.insert('end', f'Prediction: {SHORT_NAME[t]} {horizon_text(r.get("horizon", "3h"))}   |   '
+                        f'chance level: {self.p(CHANCE[t])}   |   '
                         f'run time: {r["minutes"]} min   |   different from the best: '
                         f'{r.get("variation", DEFAULT_VARIATION)}%\n')
         kinds = r.get('kinds', ALL_KINDS)
@@ -2248,7 +2351,7 @@ class SpyTradingLab(tk.Tk):
         if not self._ai_allowed():
             return
         target, goal, key, tf = self.target.get(), self._goal(), self._key(), self.tf()
-        hist = self.history_len.get()
+        hist, horizon = self.history_len.get(), self.horizon.get()
         entry = load_memory().get(key)
         if not entry or not entry.get('models'):
             self.status.configure(text='Nothing saved yet for this prediction type, goal and price source. Run it first.',
@@ -2263,7 +2366,8 @@ class SpyTradingLab(tk.Tk):
 
         def work():
             try:
-                self.q.put(('compare', compare_models(self._get_built(tf, hist), tf, target, entry, goal)))
+                self.q.put(('compare', compare_models(self._get_built(tf, hist, horizon), tf, target, entry, goal,
+                                                      horizon)))
             except Exception as e:
                 self.q.put(('error', f'{type(e).__name__}: {e}'))
         self.worker = threading.Thread(target=work, daemon=True)
@@ -2717,7 +2821,10 @@ class SpyTradingLab(tk.Tk):
             self.history_len.set(sys.argv[sys.argv.index('--history') + 1])
         for flag, t in (('--vol', 'vol'), ('--dir', 'dir'), ('--updown', 'updown')):
             if flag in sys.argv:
-                self.target.set(t)
+                self._set_target(t)
+        if '--horizon' in sys.argv:
+            self.horizon.set(sys.argv[sys.argv.index('--horizon') + 1])
+            self._show_prediction_choice()
         self._sync_goal()
         for flag, g in (('--score', 'score'), ('--profit', 'profit')):
             if flag in sys.argv:
