@@ -801,9 +801,11 @@ def run_walk_forward(data, tf, target, feats, n_gens, n_per_gen, send, stop, goa
 
 
 def run_until_profitable(data, tf, target, feats, n_gens, n_per_gen, send, stop, goal, variation, kinds, nn,
-                         max_tries, profit_target=0.0, horizon='3h'):
-    """Fresh runs, one after the other, until a champion makes at least profit_target (0.05 = +5%) in the
+                         max_tries, profit_target=0.0, horizon='3h', seeds=()):
+    """Runs one after the other until a champion makes at least profit_target (0.05 = +5%) in the
     final test, after costs. profit_target 0 means any profit.
+    The first try starts from the saved best models (seeds). Each try then saves its best models, and the
+    next try starts from them, so nothing found is lost.
     The newest bars (the check period) are never used by any try: the winner is tested on them once,
     at the very end, to see whether its final-test profit was real or luck."""
     gap = horizon_bars(horizon, tf)
@@ -812,17 +814,23 @@ def run_until_profitable(data, tf, target, feats, n_gens, n_per_gen, send, stop,
     check_txt = f'{check.index[0]:%Y-%m-%d} to {check.index[-1]:%Y-%m-%d}'
     t0 = time.time()
     tries, winner = [], None
+    seeds = list(seeds)
     for k in range(1, max_tries + 1):
         send(('try', k, max_tries, check_txt))
-        r = run_search(main, tf, target, feats, n_gens, n_per_gen, send, stop, (), goal, variation, kinds, nn,
+        r = run_search(main, tf, target, feats, n_gens, n_per_gen, send, stop, seeds, goal, variation, kinds, nn,
                        report=False, horizon=horizon)
         if r is None:
             send(('until_stopped', tries))
             return
+        # Save this try's best models (the window writes them to the saved-models file), and continue from them.
+        send(('until_saved', r['memory_key'], r['elites'], n_gens, k == 1 and not seeds))
+        started_from = len(seeds)
+        seeds = unpack_saved(r['elites'], feats)
         test = r['test'] or {}
         pnl = test.get('pnl', float('nan'))
         tries.append({'try': k, 'test_pnl': pnl, 'test_steady': test.get('steady', float('nan')),
-                      'kind': r['champion']['kind'], 'test_period': r['test_period']})
+                      'kind': r['champion']['kind'], 'test_period': r['test_period'],
+                      'started_from': started_from, 'saved': len(r['elites'])})
         send(('try_done', tries[-1]))
         if (pnl > 0) if profit_target <= 0 else (pnl >= profit_target):
             winner = r
@@ -1803,8 +1811,10 @@ class SpyTradingLab(tk.Tk):
             '(after costs).\n\n'
             f'The newest {CHECK_SHARE:.0%} of the bars are kept aside: no try ever sees them. The winner is tested '
             'on them once at the end, to show if its profit was real or luck.\n\n'
-            'The higher the profit you ask for, the more tries it takes, and the more the winner is picked by luck. '
-            'Saved best models are not used or changed.')).pack(anchor='w')
+            'The first try starts from your saved best models. Each try saves its best models when it ends, '
+            'and the next try continues from them, so nothing is lost.\n\n'
+            'The higher the profit you ask for, the more tries it takes, and the more the winner is picked by luck: '
+            'the check period is the honest result.')).pack(anchor='w')
         form = ttk.Frame(win, padding=(14, 0))
         form.pack(anchor='w')
         pct = tk.StringVar(value=getattr(self, 'last_target_pct', '0'))
@@ -1921,8 +1931,9 @@ class SpyTradingLab(tk.Tk):
                           f'(plus {max(0, n_models - len(seeds))} new random ones).' if seeds else '')
         if until_tries:
             goal_txt = 'any profit' if profit_target <= 0 else f'at least {profit_target:+.2%}'.replace('.00%', '%')
-            self.seed_note = (f'TRAIN UNTIL {goal_txt.upper()} in the final test: at most {until_tries} fresh tries. '
-                              f'The newest {CHECK_SHARE:.0%} of the bars are kept aside as the check period.')
+            self.seed_note = (f'TRAIN UNTIL {goal_txt.upper()} in the final test: at most {until_tries} {"try" if until_tries == 1 else "tries"}, each '
+                              f'continuing from the best models saved so far ({len(seeds)} saved at the start). The '
+                              f'newest {CHECK_SHARE:.0%} of the bars are kept aside as the check period.')
         if walk_forward:
             self.seed_note = (f'WALK-FORWARD TEST: one fresh AI run per {WF_PERIOD[tf][1]}, each learning only on '
                               'the bars before the period it trades.')
@@ -1944,7 +1955,7 @@ class SpyTradingLab(tk.Tk):
                 elif until_tries:
                     run_until_profitable(self._get_built(tf, hist, horizon), tf, target, feats, n_gens, n_models,
                                          self.q.put, self.stop, goal, variation, kinds, nn, until_tries,
-                                         profit_target, horizon)
+                                         profit_target, horizon, seeds)
                 else:
                     run_search(self._get_built(tf, hist, horizon), tf, target, feats, n_gens, n_models, self.q.put,
                                self.stop, seeds, goal, variation, kinds, nn, horizon=horizon)
@@ -2096,6 +2107,10 @@ class SpyTradingLab(tk.Tk):
             self.history = []
             self._render_results()
             self._finish(f'Stopped after {len(msg[1])} tested periods. Nothing was saved.')
+        elif kind == 'until_saved':
+            _, key, elites, gens, fresh = msg
+            save_memory(key, elites, gens, started_fresh=fresh)
+            self._refresh_memory_label()
         elif kind == 'try_done':
             self.until_log.append(msg[1])
             self._render_results()
@@ -2145,7 +2160,8 @@ class SpyTradingLab(tk.Tk):
             pnl = t['test_pnl']
             o.insert('end', f'Try {t["try"]:>3}: final-test profit ')
             o.insert('end', self.p(pnl, sign=True), 'good' if pnl > 0 else 'bad')
-            o.insert('end', f'  (worst third {self.p(t["test_steady"], sign=True)}, {kind_name(t["kind"])})\n')
+            o.insert('end', f'  (worst third {self.p(t["test_steady"], sign=True)}, {kind_name(t["kind"])}'
+                            + (f', {t["saved"]} best models saved' if 'saved' in t else '') + ')\n')
         for h in self.history:
             prof = h.get('goal') in MONEY_GOALS
             what = {'profit': 'profit', 'steady': 'worst-third profit'}.get(h.get('goal'), 'score')
